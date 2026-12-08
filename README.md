@@ -33,8 +33,13 @@
     must be released before the next call to [Parse](https://godoc.org/github.com/valyala/fastjson#Parser.Parse).
     Otherwise the program may work improperly. The same applies to objects returned by [Arena](https://godoc.org/github.com/valyala/fastjson#Arena).
     Adhere recommendations from [docs](https://godoc.org/github.com/valyala/fastjson).
-  * Cannot parse JSON from `io.Reader`. There is [Scanner](https://godoc.org/github.com/valyala/fastjson#Scanner)
-    for parsing stream of JSON values from a string.
+  * `Parser`/`Scanner` operate on complete strings/byte slices. For a stream of
+    JSON values arriving from an `io.Reader` in arbitrary-sized chunks, use
+    [ReaderScanner](https://pkg.go.dev/github.com/valyala/fastjson#ReaderScanner)
+    (or `Scanner.InitReader`): it produces values one by one, handles chunks
+    splitting UTF-8 sequences and escapes, reports errors with cumulative byte
+    offsets, and supports a configurable per-value buffer limit
+    (`MaxValueSize`).
 
 
 ## Usage
