@@ -275,8 +275,40 @@ func escapeString(dst []byte, s string) []byte {
 		return dst
 	}
 
-	// Slow path.
-	return strconv.AppendQuote(dst, s)
+	// Slow path. strconv.AppendQuote emits Go-specific escapes such as \a,
+	// \v and \xNN for control characters, which are not valid JSON escapes
+	// and are rejected by ValidateBytes and encoding/json. Escape the string
+	// according to RFC 8259 instead.
+	dst = append(dst, '"')
+	const hexDigits = "0123456789abcdef"
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '"':
+			dst = append(dst, '\\', '"')
+		case c == '\\':
+			dst = append(dst, '\\', '\\')
+		case c >= 0x20:
+			// Any byte >= 0x20 is legal unescaped in a JSON string,
+			// including DEL (0x7f) and the bytes of valid UTF-8 sequences.
+			dst = append(dst, c)
+		case c == '\b':
+			dst = append(dst, '\\', 'b')
+		case c == '\f':
+			dst = append(dst, '\\', 'f')
+		case c == '\n':
+			dst = append(dst, '\\', 'n')
+		case c == '\r':
+			dst = append(dst, '\\', 'r')
+		case c == '\t':
+			dst = append(dst, '\\', 't')
+		default:
+			// Other C0 control characters (U+0000..U+001F) must use \u00XX.
+			dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xf])
+		}
+	}
+	dst = append(dst, '"')
+	return dst
 }
 
 func hasSpecialChars(s string) bool {
