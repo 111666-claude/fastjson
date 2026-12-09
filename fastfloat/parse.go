@@ -187,179 +187,30 @@ func ParseInt64(s string) (int64, error) {
 	return d, nil
 }
 
-// Exact powers of 10.
-//
-// This works faster than math.Pow10, since it avoids additional multiplication.
-var float64pow10 = [...]float64{
-	1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
-}
+// maxMantissaDigits is the maximum number of significant decimal digits
+// accumulated in the uint64 mantissa before the exact strconv fallback is
+// used. 17 digits keeps the value safely within uint64 range while covering
+// the width needed for correctly rounded binary64 results.
+const maxMantissaDigits = 17
 
-// ParseBestEffort parses floating-point number s.
+// parseFloat64 parses floating-point number s, sharing the implementation of
+// Parse and ParseBestEffort.
 //
-// It is equivalent to strconv.ParseFloat(s, 64), but is faster.
+// The mantissa and decimal exponent are accumulated as integers, then rounded
+// to binary64 in a single step by the Eisel-Lemire algorithm (see eisel.go),
+// so the result is bit-for-bit identical to strconv.ParseFloat(s, 64) for
+// every finite result. The algorithm never allocates. It is inconclusive only
+// for half-way, subnormal-boundary or out-of-range exponents, in which case
+// strconv.ParseFloat is used as an exact fallback (also used for overly long
+// mantissas).
 //
-// 0 is returned if the number cannot be parsed.
-// See also Parse, which returns parse error if the number cannot be parsed.
-func ParseBestEffort(s string) float64 {
+// If bestEffort is true, any failure yields 0; otherwise the original parse
+// errors are returned, preserving the Parse API error semantics.
+func parseFloat64(s string, bestEffort bool) (float64, error) {
 	if len(s) == 0 {
-		return 0
-	}
-	i := uint(0)
-	minus := s[0] == '-'
-	if minus {
-		i++
-		if i >= uint(len(s)) {
-			return 0
+		if bestEffort {
+			return 0, nil
 		}
-	}
-
-	// the integer part might be elided to remain compliant
-	// with https://go.dev/ref/spec#Floating-point_literals
-	if s[i] == '.' && (i+1 >= uint(len(s)) || s[i+1] < '0' || s[i+1] > '9') {
-		return 0
-	}
-
-	d := uint64(0)
-	j := i
-	for i < uint(len(s)) {
-		if s[i] >= '0' && s[i] <= '9' {
-			d = d*10 + uint64(s[i]-'0')
-			i++
-			if i > 18 {
-				// The integer part may be out of range for uint64.
-				// Fall back to slow parsing.
-				f, err := strconv.ParseFloat(s, 64)
-				if err != nil && !math.IsInf(f, 0) {
-					return 0
-				}
-				return f
-			}
-			continue
-		}
-		break
-	}
-	if i <= j && s[i] != '.' {
-		s = s[i:]
-		if strings.HasPrefix(s, "+") {
-			s = s[1:]
-		}
-		// "infinity" is needed for OpenMetrics support.
-		// See https://github.com/OpenObservability/OpenMetrics/blob/master/OpenMetrics.md
-		if strings.EqualFold(s, "inf") || strings.EqualFold(s, "infinity") {
-			if minus {
-				return -inf
-			}
-			return inf
-		}
-		if strings.EqualFold(s, "nan") {
-			return nan
-		}
-		return 0
-	}
-	f := float64(d)
-	if i >= uint(len(s)) {
-		// Fast path - just integer.
-		if minus {
-			f = -f
-		}
-		return f
-	}
-
-	if s[i] == '.' {
-		// Parse fractional part.
-		i++
-		if i >= uint(len(s)) {
-			// the fractional part may be elided to remain compliant
-			// with https://go.dev/ref/spec#Floating-point_literals
-			return f
-		}
-		k := i
-		for i < uint(len(s)) {
-			if s[i] >= '0' && s[i] <= '9' {
-				d = d*10 + uint64(s[i]-'0')
-				i++
-				if i-j >= uint(len(float64pow10)) {
-					// The mantissa is out of range. Fall back to standard parsing.
-					f, err := strconv.ParseFloat(s, 64)
-					if err != nil && !math.IsInf(f, 0) {
-						return 0
-					}
-					return f
-				}
-				continue
-			}
-			break
-		}
-		if i < k {
-			return 0
-		}
-		// Convert the entire mantissa to a float at once to avoid rounding errors.
-		f = float64(d) / float64pow10[i-k]
-		if i >= uint(len(s)) {
-			// Fast path - parsed fractional number.
-			if minus {
-				f = -f
-			}
-			return f
-		}
-	}
-	if s[i] == 'e' || s[i] == 'E' {
-		// Parse exponent part.
-		i++
-		if i >= uint(len(s)) {
-			return 0
-		}
-		expMinus := false
-		if s[i] == '+' || s[i] == '-' {
-			expMinus = s[i] == '-'
-			i++
-			if i >= uint(len(s)) {
-				return 0
-			}
-		}
-		exp := int16(0)
-		j := i
-		for i < uint(len(s)) {
-			if s[i] >= '0' && s[i] <= '9' {
-				exp = exp*10 + int16(s[i]-'0')
-				i++
-				if exp > 300 {
-					// The exponent may be too big for float64.
-					// Fall back to standard parsing.
-					f, err := strconv.ParseFloat(s, 64)
-					if err != nil && !math.IsInf(f, 0) {
-						return 0
-					}
-					return f
-				}
-				continue
-			}
-			break
-		}
-		if i <= j {
-			return 0
-		}
-		if expMinus {
-			exp = -exp
-		}
-		f *= math.Pow10(int(exp))
-		if i >= uint(len(s)) {
-			if minus {
-				f = -f
-			}
-			return f
-		}
-	}
-	return 0
-}
-
-// Parse parses floating-point number s.
-//
-// It is equivalent to strconv.ParseFloat(s, 64), but is faster.
-//
-// See also ParseBestEffort.
-func Parse(s string) (float64, error) {
-	if len(s) == 0 {
 		return 0, fmt.Errorf("cannot parse float64 from empty string")
 	}
 	i := uint(0)
@@ -367,6 +218,9 @@ func Parse(s string) (float64, error) {
 	if minus {
 		i++
 		if i >= uint(len(s)) {
+			if bestEffort {
+				return 0, nil
+			}
 			return 0, fmt.Errorf("cannot parse float64 from %q", s)
 		}
 	}
@@ -374,6 +228,9 @@ func Parse(s string) (float64, error) {
 	// the integer part might be elided to remain compliant
 	// with https://go.dev/ref/spec#Floating-point_literals
 	if s[i] == '.' && (i+1 >= uint(len(s)) || s[i+1] < '0' || s[i+1] > '9') {
+		if bestEffort {
+			return 0, nil
+		}
 		return 0, fmt.Errorf("missing integer and fractional part in %q", s)
 	}
 
@@ -388,6 +245,9 @@ func Parse(s string) (float64, error) {
 				// Fall back to slow parsing.
 				f, err := strconv.ParseFloat(s, 64)
 				if err != nil && !math.IsInf(f, 0) {
+					if bestEffort {
+						return 0, nil
+					}
 					return 0, err
 				}
 				return f, nil
@@ -412,34 +272,44 @@ func Parse(s string) (float64, error) {
 		if strings.EqualFold(ss, "nan") {
 			return nan, nil
 		}
+		if bestEffort {
+			return 0, nil
+		}
 		return 0, fmt.Errorf("unparsed tail left after parsing float64 from %q: %q", s, ss)
 	}
-	f := float64(d)
 	if i >= uint(len(s)) {
 		// Fast path - just integer.
+		f := float64(d)
 		if minus {
 			f = -f
 		}
 		return f, nil
 	}
 
+	// fracDigits counts the significant decimal digits after the point; the
+	// value accumulated so far is d*10^(-fracDigits) (times 10^exp later).
+	fracDigits := 0
 	if s[i] == '.' {
 		// Parse fractional part.
 		i++
 		if i >= uint(len(s)) {
-			// the fractional part might be elided to remain compliant
+			// the fractional part may be elided to remain compliant
 			// with https://go.dev/ref/spec#Floating-point_literals
-			return f, nil
+			return eiselOrFallback(d, -fracDigits, minus, s, bestEffort)
 		}
 		k := i
 		for i < uint(len(s)) {
 			if s[i] >= '0' && s[i] <= '9' {
 				d = d*10 + uint64(s[i]-'0')
+				fracDigits++
 				i++
-				if i-j >= uint(len(float64pow10)) {
+				if i-j >= uint(maxMantissaDigits) {
 					// The mantissa is out of range. Fall back to standard parsing.
 					f, err := strconv.ParseFloat(s, 64)
 					if err != nil && !math.IsInf(f, 0) {
+						if bestEffort {
+							return 0, nil
+						}
 						return 0, fmt.Errorf("cannot parse mantissa in %q: %s", s, err)
 					}
 					return f, nil
@@ -449,22 +319,23 @@ func Parse(s string) (float64, error) {
 			break
 		}
 		if i < k {
+			if bestEffort {
+				return 0, nil
+			}
 			return 0, fmt.Errorf("cannot find mantissa in %q", s)
 		}
-		// Convert the entire mantissa to a float at once to avoid rounding errors.
-		f = float64(d) / float64pow10[i-k]
 		if i >= uint(len(s)) {
 			// Fast path - parsed fractional number.
-			if minus {
-				f = -f
-			}
-			return f, nil
+			return eiselOrFallback(d, -fracDigits, minus, s, bestEffort)
 		}
 	}
 	if s[i] == 'e' || s[i] == 'E' {
 		// Parse exponent part.
 		i++
 		if i >= uint(len(s)) {
+			if bestEffort {
+				return 0, nil
+			}
 			return 0, fmt.Errorf("cannot parse exponent in %q", s)
 		}
 		expMinus := false
@@ -472,6 +343,9 @@ func Parse(s string) (float64, error) {
 			expMinus = s[i] == '-'
 			i++
 			if i >= uint(len(s)) {
+				if bestEffort {
+					return 0, nil
+				}
 				return 0, fmt.Errorf("cannot parse exponent in %q", s)
 			}
 		}
@@ -486,6 +360,9 @@ func Parse(s string) (float64, error) {
 					// Fall back to standard parsing.
 					f, err := strconv.ParseFloat(s, 64)
 					if err != nil && !math.IsInf(f, 0) {
+						if bestEffort {
+							return 0, nil
+						}
 						return 0, fmt.Errorf("cannot parse exponent in %q: %s", s, err)
 					}
 					return f, nil
@@ -495,20 +372,65 @@ func Parse(s string) (float64, error) {
 			break
 		}
 		if i <= j {
+			if bestEffort {
+				return 0, nil
+			}
 			return 0, fmt.Errorf("cannot parse exponent in %q", s)
 		}
+		exp10 := int(exp) - fracDigits
 		if expMinus {
-			exp = -exp
+			exp10 = -int(exp) - fracDigits
 		}
-		f *= math.Pow10(int(exp))
 		if i >= uint(len(s)) {
-			if minus {
-				f = -f
-			}
-			return f, nil
+			return eiselOrFallback(d, exp10, minus, s, bestEffort)
 		}
 	}
+	if bestEffort {
+		return 0, nil
+	}
 	return 0, fmt.Errorf("cannot parse float64 from %q", s)
+}
+
+// eiselOrFallback rounds d*10^exp10 to binary64 with the Eisel-Lemire
+// algorithm. The algorithm is inconclusive only for rare half-way cases and
+// subnormal/overflow boundaries; for those it falls back to the exact
+// strconv.ParseFloat implementation. It performs no allocations on the fast
+// path.
+//
+// On the fallback, error semantics follow the surrounding parser: best-effort
+// callers get 0 for any failure, strict callers get the strconv error.
+func eiselOrFallback(d uint64, exp10 int, minus bool, s string, bestEffort bool) (float64, error) {
+	if f, ok := eiselLemire64(d, exp10, minus); ok {
+		return f, nil
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil && !math.IsInf(f, 0) {
+		if bestEffort {
+			return 0, nil
+		}
+		return 0, err
+	}
+	return f, nil
+}
+
+// ParseBestEffort parses floating-point number s.
+//
+// It is equivalent to strconv.ParseFloat(s, 64), but is faster.
+//
+// 0 is returned if the number cannot be parsed.
+// See also Parse, which returns parse error if the number cannot be parsed.
+func ParseBestEffort(s string) float64 {
+	f, _ := parseFloat64(s, true)
+	return f
+}
+
+// Parse parses floating-point number s.
+//
+// It is equivalent to strconv.ParseFloat(s, 64), but is faster.
+//
+// See also ParseBestEffort.
+func Parse(s string) (float64, error) {
+	return parseFloat64(s, false)
 }
 
 var inf = math.Inf(1)
