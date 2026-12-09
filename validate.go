@@ -4,13 +4,28 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Validate validates JSON s.
 func Validate(s string) error {
+	return validate(s, false)
+}
+
+// ValidateStrict validates JSON s.
+//
+// Unlike Validate, it also rejects string values and object keys containing
+// invalid UTF-8 (invalid bytes, overlong encodings, truncated sequences)
+// or unpaired Unicode surrogates, either as raw bytes or as \uXXXX escape
+// sequences.
+func ValidateStrict(s string) error {
+	return validate(s, true)
+}
+
+func validate(s string, strict bool) error {
 	s = skipWS(s)
 
-	tail, err := validateValue(s)
+	tail, err := validateValue(s, strict)
 	if err != nil {
 		return fmt.Errorf("cannot parse JSON: %s; unparsed tail: %q", err, startEndString(tail))
 	}
@@ -26,27 +41,36 @@ func ValidateBytes(b []byte) error {
 	return Validate(b2s(b))
 }
 
-func validateValue(s string) (string, error) {
+// ValidateBytesStrict validates JSON b.
+//
+// Unlike ValidateBytes, it also rejects string values and object keys
+// containing invalid UTF-8 or unpaired Unicode surrogates.
+// See ValidateStrict for details.
+func ValidateBytesStrict(b []byte) error {
+	return ValidateStrict(b2s(b))
+}
+
+func validateValue(s string, strict bool) (string, error) {
 	if len(s) == 0 {
 		return s, fmt.Errorf("cannot parse empty string")
 	}
 
 	if s[0] == '{' {
-		tail, err := validateObject(s[1:])
+		tail, err := validateObject(s[1:], strict)
 		if err != nil {
 			return tail, fmt.Errorf("cannot parse object: %s", err)
 		}
 		return tail, nil
 	}
 	if s[0] == '[' {
-		tail, err := validateArray(s[1:])
+		tail, err := validateArray(s[1:], strict)
 		if err != nil {
 			return tail, fmt.Errorf("cannot parse array: %s", err)
 		}
 		return tail, nil
 	}
 	if s[0] == '"' {
-		sv, tail, err := validateString(s[1:])
+		sv, tail, err := validateString(s[1:], strict)
 		if err != nil {
 			return tail, fmt.Errorf("cannot parse string: %s", err)
 		}
@@ -84,7 +108,7 @@ func validateValue(s string) (string, error) {
 	return tail, nil
 }
 
-func validateArray(s string) (string, error) {
+func validateArray(s string, strict bool) (string, error) {
 	s = skipWS(s)
 	if len(s) == 0 {
 		return s, fmt.Errorf("missing ']'")
@@ -97,7 +121,7 @@ func validateArray(s string) (string, error) {
 		var err error
 
 		s = skipWS(s)
-		s, err = validateValue(s)
+		s, err = validateValue(s, strict)
 		if err != nil {
 			return s, fmt.Errorf("cannot parse array value: %s", err)
 		}
@@ -118,7 +142,7 @@ func validateArray(s string) (string, error) {
 	}
 }
 
-func validateObject(s string) (string, error) {
+func validateObject(s string, strict bool) (string, error) {
 	s = skipWS(s)
 	if len(s) == 0 {
 		return s, fmt.Errorf("missing '}'")
@@ -137,7 +161,7 @@ func validateObject(s string) (string, error) {
 		}
 
 		var key string
-		key, s, err = validateKey(s[1:])
+		key, s, err = validateKey(s[1:], strict)
 		if err != nil {
 			return s, fmt.Errorf("cannot parse object key: %s", err)
 		}
@@ -155,7 +179,7 @@ func validateObject(s string) (string, error) {
 
 		// Parse value
 		s = skipWS(s)
-		s, err = validateValue(s)
+		s, err = validateValue(s, strict)
 		if err != nil {
 			return s, fmt.Errorf("cannot parse object value: %s", err)
 		}
@@ -176,23 +200,33 @@ func validateObject(s string) (string, error) {
 
 // validateKey is similar to validateString, but is optimized
 // for typical object keys, which are quite small and have no escape sequences.
-func validateKey(s string) (string, string, error) {
+func validateKey(s string, strict bool) (string, string, error) {
 	for i := 0; i < len(s); i++ {
 		if s[i] == '"' {
 			// Fast path - the key doesn't contain escape sequences.
+			if strict {
+				if err := validateStringUnicode(s[:i]); err != nil {
+					return s[:i], s[i+1:], err
+				}
+			}
 			return s[:i], s[i+1:], nil
 		}
 		if s[i] == '\\' {
 			// Slow path - the key contains escape sequences.
-			return validateString(s)
+			return validateString(s, strict)
 		}
 	}
 	return "", s, fmt.Errorf(`missing closing '"'`)
 }
 
-func validateString(s string) (string, string, error) {
+func validateString(s string, strict bool) (string, string, error) {
 	// Try fast path - a string without escape sequences.
 	if n := strings.IndexByte(s, '"'); n >= 0 && strings.IndexByte(s[:n], '\\') < 0 {
+		if strict {
+			if err := validateStringUnicode(s[:n]); err != nil {
+				return s[:n], s[n+1:], err
+			}
+		}
 		return s[:n], s[n+1:], nil
 	}
 
@@ -200,6 +234,11 @@ func validateString(s string) (string, string, error) {
 	rs, tail, err := parseRawString(s)
 	if err != nil {
 		return rs, tail, err
+	}
+	if strict {
+		if err := validateStringUnicode(rs); err != nil {
+			return rs, tail, err
+		}
 	}
 	for {
 		n := strings.IndexByte(rs, '\\')
@@ -230,6 +269,66 @@ func validateString(s string) (string, string, error) {
 			return rs, tail, fmt.Errorf(`unknown escape sequence \%c`, ch)
 		}
 	}
+}
+
+// validateStringUnicode strictly validates Unicode correctness of a raw JSON
+// string contents - the part between the quotes, with escape sequences kept
+// intact:
+//
+//   - Raw bytes must be valid UTF-8. This rejects invalid bytes, overlong
+//     encodings, truncated multi-byte sequences and UTF-8 encoded surrogate
+//     code points.
+//   - \uXXXX escape sequences encoding surrogate code points must form valid
+//     surrogate pairs: a high surrogate must be immediately followed by
+//     a \uXXXX escape sequence encoding a low surrogate.
+//
+// Malformed \uXXXX escape sequences (invalid hex digits or too short ones)
+// are ignored here, since they are caught by the general escape sequence
+// validation in validateString.
+func validateStringUnicode(s string) error {
+	if !utf8.ValidString(s) {
+		return fmt.Errorf("string contains invalid UTF-8")
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' {
+			continue
+		}
+		i++
+		if i >= len(s) || s[i] != 'u' {
+			// Not a \u escape sequence - skip the escaped char.
+			continue
+		}
+		if i+5 > len(s) {
+			// Too short \uXXXX escape sequence - nothing to check.
+			continue
+		}
+		xs := s[i+1 : i+5]
+		x, err := strconv.ParseUint(xs, 16, 16)
+		if err != nil {
+			// Invalid hex digits - nothing to check.
+			continue
+		}
+		i += 4 // Skip the hex digits.
+		if x < 0xD800 || x > 0xDFFF {
+			// Not a surrogate.
+			continue
+		}
+		if x > 0xDBFF {
+			return fmt.Errorf(`unpaired low surrogate \u%s`, xs)
+		}
+		// A high surrogate must be immediately followed by a \uXXXX
+		// escape sequence encoding a low surrogate.
+		if i+7 > len(s) || s[i+1] != '\\' || s[i+2] != 'u' {
+			return fmt.Errorf(`unpaired high surrogate \u%s`, xs)
+		}
+		xs2 := s[i+3 : i+7]
+		x2, err := strconv.ParseUint(xs2, 16, 16)
+		if err != nil || x2 < 0xDC00 || x2 > 0xDFFF {
+			return fmt.Errorf(`high surrogate \u%s is not followed by a low surrogate`, xs)
+		}
+		i += 6 // Skip the low surrogate escape sequence.
+	}
+	return nil
 }
 
 func validateNumber(s string) (string, error) {

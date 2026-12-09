@@ -28,11 +28,29 @@ type Parser struct {
 //
 // Use Scanner if a stream of JSON values must be parsed.
 func (p *Parser) Parse(s string) (*Value, error) {
+	return p.parse(s, false)
+}
+
+// ParseStrict parses s containing JSON.
+//
+// Unlike Parse, it also rejects string values and object keys containing
+// invalid UTF-8 (invalid bytes, overlong encodings, truncated sequences)
+// or unpaired Unicode surrogates, either as raw bytes or as \uXXXX escape
+// sequences.
+//
+// The returned value is valid until the next call to Parse*.
+//
+// Use Scanner if a stream of JSON values must be parsed.
+func (p *Parser) ParseStrict(s string) (*Value, error) {
+	return p.parse(s, true)
+}
+
+func (p *Parser) parse(s string, strict bool) (*Value, error) {
 	s = skipWS(s)
 	p.b = append(p.b[:0], s...)
 	p.c.reset()
 
-	v, tail, err := parseValue(b2s(p.b), &p.c, 0)
+	v, tail, err := parseValue(b2s(p.b), &p.c, 0, strict)
 	if err != nil {
 		return nil, fmt.Errorf("cannot parse JSON: %s; unparsed tail: %q", err, startEndString(tail))
 	}
@@ -50,6 +68,19 @@ func (p *Parser) Parse(s string) (*Value, error) {
 // Use Scanner if a stream of JSON values must be parsed.
 func (p *Parser) ParseBytes(b []byte) (*Value, error) {
 	return p.Parse(b2s(b))
+}
+
+// ParseBytesStrict parses b containing JSON.
+//
+// Unlike ParseBytes, it also rejects string values and object keys
+// containing invalid UTF-8 or unpaired Unicode surrogates.
+// See ParseStrict for details.
+//
+// The returned Value is valid until the next call to Parse*.
+//
+// Use Scanner if a stream of JSON values must be parsed.
+func (p *Parser) ParseBytesStrict(b []byte) (*Value, error) {
+	return p.ParseStrict(b2s(b))
 }
 
 type cache struct {
@@ -98,7 +129,7 @@ type kv struct {
 // MaxDepth is the maximum depth for nested JSON.
 const MaxDepth = 300
 
-func parseValue(s string, c *cache, depth int) (*Value, string, error) {
+func parseValue(s string, c *cache, depth int, strict bool) (*Value, string, error) {
 	if len(s) == 0 {
 		return nil, s, fmt.Errorf("cannot parse empty string")
 	}
@@ -108,14 +139,14 @@ func parseValue(s string, c *cache, depth int) (*Value, string, error) {
 	}
 
 	if s[0] == '{' {
-		v, tail, err := parseObject(s[1:], c, depth)
+		v, tail, err := parseObject(s[1:], c, depth, strict)
 		if err != nil {
 			return nil, tail, fmt.Errorf("cannot parse object: %s", err)
 		}
 		return v, tail, nil
 	}
 	if s[0] == '[' {
-		v, tail, err := parseArray(s[1:], c, depth)
+		v, tail, err := parseArray(s[1:], c, depth, strict)
 		if err != nil {
 			return nil, tail, fmt.Errorf("cannot parse array: %s", err)
 		}
@@ -125,6 +156,11 @@ func parseValue(s string, c *cache, depth int) (*Value, string, error) {
 		ss, tail, err := parseRawString(s[1:])
 		if err != nil {
 			return nil, tail, fmt.Errorf("cannot parse string: %s", err)
+		}
+		if strict {
+			if err := validateStringUnicode(ss); err != nil {
+				return nil, tail, fmt.Errorf("cannot parse string: %s", err)
+			}
 		}
 		v := c.getValue()
 		v.t = typeRawString
@@ -167,7 +203,7 @@ func parseValue(s string, c *cache, depth int) (*Value, string, error) {
 	return v, tail, nil
 }
 
-func parseArray(s string, c *cache, depth int) (*Value, string, error) {
+func parseArray(s string, c *cache, depth int, strict bool) (*Value, string, error) {
 	s = skipWS(s)
 	if len(s) == 0 {
 		return nil, s, fmt.Errorf("missing ']'")
@@ -188,7 +224,7 @@ func parseArray(s string, c *cache, depth int) (*Value, string, error) {
 		var err error
 
 		s = skipWS(s)
-		v, s, err = parseValue(s, c, depth)
+		v, s, err = parseValue(s, c, depth, strict)
 		if err != nil {
 			return nil, s, fmt.Errorf("cannot parse array value: %s", err)
 		}
@@ -210,7 +246,7 @@ func parseArray(s string, c *cache, depth int) (*Value, string, error) {
 	}
 }
 
-func parseObject(s string, c *cache, depth int) (*Value, string, error) {
+func parseObject(s string, c *cache, depth int, strict bool) (*Value, string, error) {
 	s = skipWS(s)
 	if len(s) == 0 {
 		return nil, s, fmt.Errorf("missing '}'")
@@ -239,6 +275,11 @@ func parseObject(s string, c *cache, depth int) (*Value, string, error) {
 		if err != nil {
 			return nil, s, fmt.Errorf("cannot parse object key: %s", err)
 		}
+		if strict {
+			if err := validateStringUnicode(kv.k); err != nil {
+				return nil, s, fmt.Errorf("cannot parse object key: %s", err)
+			}
+		}
 		s = skipWS(s)
 		if len(s) == 0 || s[0] != ':' {
 			return nil, s, fmt.Errorf("missing ':' after object key")
@@ -247,7 +288,7 @@ func parseObject(s string, c *cache, depth int) (*Value, string, error) {
 
 		// Parse value
 		s = skipWS(s)
-		kv.v, s, err = parseValue(s, c, depth)
+		kv.v, s, err = parseValue(s, c, depth, strict)
 		if err != nil {
 			return nil, s, fmt.Errorf("cannot parse object value: %s", err)
 		}
