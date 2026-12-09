@@ -75,6 +75,36 @@ Accessing multiple fields with error handling:
         // arr.1=foo
 ```
 
+RFC 6901 [JSON Pointer](https://datatracker.ietf.org/doc/rfc6901/) paths work
+directly on a parsed `Value` via `GetPointer` and `SetPointer`. Pointer tokens
+use `~1` for `/` and `~0` for `~`; the empty pointer `""` addresses the root.
+Array indexes must be canonical decimal numbers (`"0"` is valid, `"01"` is not).
+Resolution and replacement return a definite error for malformed escapes,
+missing keys, out-of-range indexes or type mismatches. `SetPointer` only
+replaces an existing slot and validates the whole path before mutating the
+tree, so a failed call leaves the document unchanged.
+
+```go
+        v := fastjson.MustParse(`{"a/b":{"~key":[10,20]}}`)
+
+        // /a~1b -> key "a/b"; /~0key -> key "~key"; /1 -> array index 1
+        got, err := v.GetPointer("/a~1b/~0key/1")
+        if err != nil {
+                log.Fatal(err)
+        }
+        fmt.Println(got.GetInt()) // 20
+
+        if err := v.SetPointer("/a~1b/~0key/1", fastjson.MustParse("99")); err != nil {
+                log.Fatal(err)
+        }
+        fmt.Println(v.GetInt("a/b", "~key", "1")) // 99
+        fmt.Println(v.String())                   // {"a/b":{"~key":[10,99]}}
+```
+
+A pointer can also be parsed once with `ParsePointer` and reused through
+`Pointer.Get` / `Pointer.Set`. The same operations work on values built with
+`Arena`.
+
 See also [examples](https://godoc.org/github.com/valyala/fastjson#pkg-examples).
 
 
