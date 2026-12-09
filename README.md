@@ -75,6 +75,32 @@ Accessing multiple fields with error handling:
         // arr.1=foo
 ```
 
+Locating the first validation error:
+
+`Validate` returns a wrapped parser message without a position. Use
+`ValidateWithPosition` (or `ValidateBytesWithPosition`) when a failure must be
+pinpointed. On the first syntax error it returns a `*ValidationError` with the
+zero-based byte `Offset` and an RFC 6901 JSON Pointer `Path` to the nearest
+determinable container or member. Object keys are JSON Pointer-escaped
+(`~` -> `~0`, `/` -> `~1`); array segments are zero-based indices in read
+order. The original `Validate` API and its error messages are unchanged.
+
+```go
+        in := "{\"items\":[{\"code\":1},{\"code\":\"bad\ntext\"}]}"
+        err := fastjson.ValidateWithPosition(in)
+        var ve *fastjson.ValidationError
+        if errors.As(err, &ve) {
+                fmt.Printf("path=%s offset=%d\n", ve.Path, ve.Offset)
+        }
+
+        // Output:
+        // path=/items/1/code offset=33
+```
+
+`ValidatePosition` is a convenience returning `(offset, path, err)`, and
+`ValidateAt` / `ValidateBytesAt` return the `*ValidationError` directly
+(`nil` when the input is valid).
+
 See also [examples](https://godoc.org/github.com/valyala/fastjson#pkg-examples).
 
 
