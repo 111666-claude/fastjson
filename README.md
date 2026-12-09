@@ -20,6 +20,9 @@
   * May quickly extract a part of the original JSON with `Value.Get(...).MarshalTo` and modify it
     with [Del](https://godoc.org/github.com/valyala/fastjson#Value.Del)
     and [Set](https://godoc.org/github.com/valyala/fastjson#Value.Set) functions.
+  * Supports [RFC 6901 JSON Pointer](https://tools.ietf.org/html/rfc6901) paths
+    (including `~0`/`~1` escapes) via `Value.PointerGet` and `Value.PointerSet`,
+    e.g. `v.PointerGet("/a~1b/~0key/1")`.
   * May parse array containing values with distinct types (aka non-homogenous types).
     For instance, `fastjson` easily parses the following JSON array `[123, "foo", [456], {"k": "v"}, null]`.
   * `fastjson` preserves the original order of object items when calling
